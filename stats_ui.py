@@ -1,5 +1,8 @@
 """Streamlit integration; all PlayCricket imports are explicit or reuse existing requests."""
 import csv
+import json
+import re
+from collections import Counter
 import io
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -237,6 +240,74 @@ def period():
     l,r=st.columns(2)
     return l.date_input('From',date(today.year,1,1),key='stats_from'),r.date_input('To',today,key='stats_to')
 
+def scorecard_diagnostic(detail, record, observed_at):
+    """Schema-only report. Do not export player names, UUIDs, secrets or raw source data."""
+    target=record['team_id']
+    objects={}
+    row_checks={}
+    enum_keys={'dismissaltext','dismissaltype','howout','dismissal','dismissalstatus','status','matchstatus','matchstate','resulttype','role','playerrole'}
+    safe_tokens={'not','out','did','bat','dnb','no','retired','hurt','absent','caught','bowled','run','runout','stumped','lbw','leg','before','wicket','hit','timed','obstructing','field','handled','ball','c','b','st','ro','hw','rt','rtno','rtout','completed','complete','final','cancelled','inprogress','selected','captain','player','substitute','reserve','wicketkeeper','keeper','and','by','yet','of','the'}
+    def safe_enum(value):
+        if isinstance(value,bool) or value is None or isinstance(value,(int,float)): return value
+        if not isinstance(value,str): return type(value).__name__
+        words=re.findall(r"[A-Za-z]+|[&:/()-]",value.lower())[:20]
+        return ' '.join(w if w in safe_tokens or w in '&:/()-' else '[redacted]' for w in words)
+    def relation(obj):
+        ids=[obj.get(k) for k in ('teamId','clubTeamId','id','battingTeamId','bowlingTeamId')]
+        for k in ('team','teamSummary','battingTeam','bowlingTeam'):
+            v=obj.get(k)
+            if isinstance(v,dict): ids.extend(v.get(f) for f in ('teamId','clubTeamId','id'))
+        if target in ids:return 'HBCC'
+        if any(cs.uid(v) in other for v in ids): return 'opponent'
+        return 'unverified'
+    tm=cs.teams(detail)
+    other=set(tm)-{target}
+    def visit(v,path='root',depth=0):
+        if depth>24: return
+        if isinstance(v,dict):
+            item=objects.setdefault(path,{'count':0,'keys':{},'team_relation':Counter(),'enums':{}})
+            item['count']+=1
+            item['team_relation'][relation(v)]+=1
+            for k,val in v.items():
+                # Arbitrary object keys (e.g. UUID-indexed maps) not exported verbatim.
+                key=k if re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,70}',k) and not cs.uid(k) else '[dynamic_key]'
+                counts=item['keys'].setdefault(key,Counter())
+                counts[type(val).__name__]+=1
+                if cs.norm(key) in enum_keys:
+                    enum=item['enums'].setdefault(key,Counter())
+                    enum[str(safe_enum(val))]+=1
+                visit(val,path+'.'+key,depth+1)
+            if isinstance(v.get('batting'),list) and isinstance(v.get('bowling'),list):
+                side=cs.batting_team(v,tm)
+                label='HBCC batting' if side==target else 'Opponent batting' if side in other else 'Unknown batting team'
+                checks=row_checks.setdefault(path,[])
+                data={'side':label,'batting_rows':len(v['batting']),'bowling_rows':len(v['bowling'])}
+                for kind,rows in [('batting',v['batting']),('bowling',v['bowling'])]:
+                    valid=[r for r in rows if isinstance(r,dict)]
+                    data[kind+'_rows_with_identified_player']=sum(bool(cs.person(r)) for r in valid)
+                    data[kind+'_rows_with_public_name']=sum(bool(cs.name(r)) and '*' not in cs.name(r) and not any(x in cs.name(r).casefold() for x in ('private player','anonymous','hidden player')) for r in valid)
+                    if kind=='batting':
+                        data['dismissal_classification']=Counter(cs.dismissal(r) for r in valid)
+                        data['missing_balls_faced']=sum(cs.num(r.get('ballsFaced')) is None for r in valid)
+                        data['zero_balls_positive_runs']=sum(cs.num(r.get('ballsFaced'))==0 and (cs.num(r.get('runsScored')) or 0)>0 for r in valid)
+                    else: data['missing_legal_balls']=sum(cs.legal_balls(r) is None for r in valid)
+                checks.append(data)
+        elif isinstance(v,list):
+            for child in v: visit(child,path+'[]',depth+1)
+    visit(detail)
+    fixture=dict(id=record['match_id'],team_id=target,grade=record['team'],category=record['category'],date=record['match_date'])
+    result={}
+    try:
+        snap=cs.extract(detail,fixture,observed_at)
+        payload=snap['payload']
+        result=dict(players=len(payload['players']),batting_rows=len(payload['batting']),bowling_rows=len(payload['bowling']),warnings=payload['warnings'])
+    except cs.ScorecardError as exc:
+        result={'parser_error':str(exc)}
+    old=record.get('payload') or {}
+    return {'diagnostic_version':1,'match_id':record['match_id'],'team':record['team'],'match_date':record['match_date'],
+            'response_observed_at':observed_at,'verified_team_count':len(tm),'stored_summary':{'players':len(old.get('players',{})),'batting_rows':len(old.get('batting',[])),'bowling_rows':len(old.get('bowling',[])),'warnings':old.get('warnings',[])},
+            'current_parser_summary':result,'innings_checks':row_checks,'response_schema':objects}
+
 def render():
     st.header('Club Statistics')
     st.caption('HBCC only · rankings calculated from stored match performances · no PlayCricket requests when changing filters')
@@ -384,6 +455,30 @@ def manage(mappings,known,missing,chosen,start,end,categories,warnings,all_recor
         if st.button('Refresh this match',disabled=selected is None,key='stats_refresh'):
             run_import([r for r in all_records if r["match_id"]==opts[selected]["match_id"]],True)
         st.caption('A correction replaces the entire stored club-side snapshot atomically. If retrieval or validation fails, the previous data is retained.')
+    with st.expander('4. Validate a scorecard (diagnostic)',expanded=False):
+        st.caption('Read-only. Checks the actual response schema for one imported match using the existing 10-minute scorecard cache. At most one request if not cached. No database writes or raw player details in the diagnostic file.')
+        opts={r['id']:r for r in chosen if r.get('status')=='completed'}
+        ids=sorted(opts,key=lambda k:(0 if opts[k]['team']=="Men's 1st XI" and opts[k]['payload'].get('warnings') else 1 if opts[k]['payload'].get('warnings') else 2,opts[k]['match_date']))
+        selected=st.selectbox('Imported scorecard to inspect',ids,format_func=lambda k:f"{opts[k]['match_date']} · {opts[k]['team']}",index=0 if ids else None,key='stats_diagnostic_match')
+        if st.button('Inspect this scorecard',disabled=selected is None,key='stats_diagnostic_run'):
+            now=time.monotonic()
+            if now-st.session_state.get('stats_last_batch',-1e9)<15:
+                st.warning('Wait at least 15 seconds before another request.')
+            else:
+                st.session_state['stats_last_batch']=now
+                try:
+                    record=opts[selected]
+                    with st.spinner('Inspecting one scorecard...'):
+                        detail,observed=fetch_detail(record['match_id'],force=False)
+                        report=scorecard_diagnostic(detail,record,observed)
+                    st.session_state['stats_diagnostic_report']=(selected,report)
+                except Exception as exc:
+                    st.error('Diagnostic failed: '+str(exc))
+        cached=st.session_state.get('stats_diagnostic_report')
+        if cached and cached[0]==selected:
+            report=cached[1]
+            st.json(report['current_parser_summary'])
+            st.download_button('Download scorecard diagnostic JSON',json.dumps(report,indent=2,ensure_ascii=False),'hbcc_scorecard_diagnostic.json','application/json',key='stats_diagnostic_download')
     if st.session_state.get('stats_action_result'):
         st.info(st.session_state['stats_action_result'])
     with st.expander('Data warnings'):
