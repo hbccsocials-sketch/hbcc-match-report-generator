@@ -130,7 +130,7 @@ def discover_grade(gid,mappings,start,end):
     """One cached grade fetch, all known HBCC sides in that grade."""
     found={}
     by_team={r['team_id']:r for r in mappings}
-    payload=fetch_grade(gid)
+    payload=paced_fetch(fetch_grade,gid)
     if not isinstance(payload,(dict,list)):
         raise ValueError('Unexpected grade response')
     for record in matches_from(payload):
@@ -358,7 +358,7 @@ def render():
     chosen=[x for x in records if x['category'] in categories]
     known=[x for x in manifest if x['category'] in categories and x['match_date']<=str(today_local())]
     captured={x['id'] for x in chosen}
-    missing=[x for x in known if x['id'] not in captured and cs.norm(x.get('fixture_status')) not in ('cancelled','canceled','matchcancelled','scheduled','upcoming','notstarted')]
+    missing=[x for x in known if x['id'] not in captured and cs.norm(x.get('fixture_status')) not in ('cancelled','canceled','matchcancelled','scheduled','upcoming','notstarted','inprogress','matchinprogress','postponed')]
     active=[x for x in chosen if x['status']=='completed']
     cancelled_discovery={r['id']:r for r in known if cs.norm(r.get('fixture_status')) in ('cancelled','canceled','matchcancelled')}
     def timestamp(value):
@@ -367,10 +367,10 @@ def render():
     quality,exclusions=warning_groups(active)
     c1,c2,c3,c4=st.columns(4)
     c1.metric('Imported matches',len({x['match_id'] for x in active}))
-    c2.metric('Known outstanding scorecards',len({x['id'] for x in missing}))
+    c2.metric('Known outstanding scorecards',len({x['match_id'] for x in missing}))
     c3.metric('Matches with data warnings',len({r['match_id'] for r,_ in quality}))
     c4.metric('Matches with player exclusions',len({r['match_id'] for r,_ in exclusions}))
-    st.caption('Player exclusions are reported separately: masked or unidentified rows are omitted from rankings. Counts are unique matches, not players.')
+    st.caption('Player exclusions are reported separately: masked or unidentified rows are omitted from rankings. Counts are unique matches, not players; a match may appear in both warning groups.')
     if active: st.caption('Latest scorecard observation: '+max(x['observed_at'] for x in active))
     if conflicting: st.error(f'{len(conflicting)} stored completed records now have a cancelled fixture status. Refresh those matches before publishing; conflicting records are excluded from rankings.')
     conflict_ids={r['id'] for r in conflicting}
@@ -398,9 +398,82 @@ def render():
     with tabs[4]:
         manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions,records)
 
+# At most one PlayCricket request at a time in this import session.
+# Space requests by at least 1.2 seconds after the previous fetch finishes.
+# Cached fetches are paced too; no automatic retry on a failed request.
+REQUEST_SPACING_SECONDS=1.2
+
+def paced_fetch(fn,*args,**kwargs):
+    now=time.monotonic()
+    last=st.session_state.get('stats_last_fetch_finished')
+    if last is not None and last<=now:
+        remaining=max(0,REQUEST_SPACING_SECONDS-(now-last))
+        if remaining>0: time.sleep(remaining)
+    try:
+        return fn(*args,**kwargs)
+    finally:
+        st.session_state['stats_last_fetch_finished']=time.monotonic()
+
+def request_error(exc):
+    response=getattr(exc,'response',None)
+    status=getattr(response,'status_code',None)
+    if status==429:
+        retry_after=getattr(response,'headers',{}).get('Retry-After')
+        return 'PlayCricket rate limit (HTTP 429). '+(f'Retry-After: {retry_after}. ' if retry_after else '')+'Wait before resuming; no automatic retry.'
+    return str(exc)
+
+def discover_queue(selected,groups,start,end,done,progress):
+    count=0; failure=''
+    for gid in selected:
+        try:
+            count+=discover_grade(gid,groups[gid],start,end)
+            done.add(gid)
+            st.session_state['stats_scanned_grades']=list(done)
+            db_rows.clear()
+            progress(len(done.intersection(groups)),len(groups),gid)
+        except Exception as exc:
+            failure=f'{gid[:8]}: {request_error(exc)}'
+            break
+    return count,failure
+
+def scorecard_queue(rows,force,progress):
+    """Deduplicate scorecard requests by match, save each successful club side immediately."""
+    matches={}
+    for row in rows:
+        matches.setdefault(row['match_id'],{})[row['id']]=row
+    done=0; saved_sides=0; skipped=0; failure=''
+    deferred=st.session_state.setdefault('stats_deferred_scorecards',{})
+    for mid,sides in matches.items():
+        try:
+            detail,observed=paced_fetch(fetch_detail,mid,force=force)
+        except Exception as exc:
+            failure=f'{mid[:8]}: {request_error(exc)}'
+            break
+        for row in sides.values():
+            try:
+                fixture=dict(id=mid,team_id=row['team_id'],grade=row['team'],category=row['category'],date=row['match_date'])
+                if cs.state(detail)=='unverified':
+                    raise cs.ScorecardError('Match not verifiably final')
+                observe(detail,fixture,observed)
+                deferred.pop(row['id'],None)
+                saved_sides+=1
+            except cs.ScorecardError as exc:
+                # A rejected scorecard is not an HTTP error. Leave its data
+                # unchanged and make it available for an explicit retry.
+                deferred[row['id']]=str(exc)
+                skipped+=1
+            except Exception as exc:
+                failure=f'{row["team"]} · {mid[:8]}: {request_error(exc)}'
+                break
+        db_rows.clear()
+        if failure: break
+        done+=1
+        progress(done,len(matches),mid)
+    return done,len(matches),saved_sides,skipped,failure
+
 def manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions,all_records):
     st.subheader('Data management')
-    st.caption('No automatic polling. An existing report can capture its already-fetched scorecard. Imports below are user-triggered and deliberately small; do not run repetitive batches without checking API permissions and limits.')
+    st.caption('No automatic polling. An existing report can capture its already-fetched scorecard. Discovery and imports are user-triggered, sequential and spaced by at least 1.2 seconds. Progress is saved as results are imported. The tool stops on request errors or rate limits; no automatic retries or repeated polling.')
     if st.session_state.get('hbcc_stats_last_capture_error'):
         st.caption('Latest optional capture issue: '+st.session_state['hbcc_stats_last_capture_error'])
     with st.expander('Grade and team coverage',expanded=True):
@@ -437,42 +510,43 @@ def manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions
         remaining=[g for g in groups if g not in done]
         st.write(f'{len(done.intersection(groups))} of {len(groups)} grades checked in this session')
         if groups: st.progress(len(done.intersection(groups))/len(groups))
-        st.caption('Automatically includes every known club grade for the selected categories and overlapping seasons. Each click checks up to four distinct grades; no scorecards are fetched. Date inclusion is based on the actual match date.')
+        st.caption('Checks all remaining known club grades for the selected categories and overlapping seasons. No scorecards are fetched in this step. Date inclusion is based on actual match dates.')
         l,r=st.columns(2)
-        run=l.button('Discover next 4 grades',disabled=not remaining,key='stats_scan_all')
+        run=l.button('Discover all club fixtures',disabled=not remaining,key='stats_scan_all')
         if r.button('Reset discovery progress',disabled=not done,key='stats_scan_reset'):
             st.session_state['stats_scanned_grades']=[]
             st.rerun()
-        st.caption('Optional: test a single grade before running the full queue.')
+        st.caption('Optional: test or refresh a single grade.')
         single=st.selectbox('Grade',list(groups),format_func=lambda g:' / '.join(x['team'] for x in groups[g])+' · '+g[:8],index=None,key='stats_scan_one_select')
         test=st.button('Discover this grade',disabled=single is None,key='stats_scan_one')
         if run or test:
-            selected=remaining[:4] if run else [single]
-            now=time.monotonic()
-            if now-st.session_state.get('stats_last_batch',-1e9)<15:
-                st.warning('Wait at least 15 seconds before another API batch.'); return
-            st.session_state['stats_last_batch']=now
-            count=0; failed=[]
-            for idx,gid in enumerate(selected):
-                try:
-                    count+=discover_grade(gid,groups[gid],start,end)
-                    done.add(gid)
-                    st.session_state['stats_scanned_grades']=list(done)
-                except Exception as exc:
-                    failed.append(f"{gid[:8]}: {exc}"); break
-                if idx<len(selected)-1: time.sleep(1.2)
-            db_rows.clear()
-            st.session_state['stats_action_result']=f'Discovered {count} fixture-side records. '+('Stopped on error: '+ '; '.join(failed) if failed else 'Continue discovery or import known scorecards.')
+            selected=remaining if run else [single]
+            bar=st.progress(len(done.intersection(groups))/len(groups))
+            status=st.empty()
+            def discovery_progress(n,total,gid):
+                bar.progress(n/total)
+                status.write(f'Checked {n} of {total} grades · {gid[:8]}')
+            count,failure=discover_queue(selected,groups,start,end,done,discovery_progress)
+            st.session_state['stats_action_result']=f'Discovered {count} fixture-side records. '+('Stopped on error: '+failure+' — successful grade checks retained; click discovery to resume.' if failure else 'Selected grade checks completed. Import outstanding scorecards next.')
+            st.session_state['stats_action_failed']=bool(failure)
             st.rerun()
     with st.expander('2. Import missing scorecards',expanded=True):
         opts={r['id']:r for r in missing}
-        selected=st.multiselect('Known outstanding matches (up to 5)',list(opts),format_func=lambda k:f"{opts[k]['match_date']} · {opts[k]['team']} · {opts[k]['match_id'][:8]}",max_selections=5,key='stats_import_selection')
-        l,r=st.columns(2)
-        if l.button('Import selected scorecards',disabled=not selected,key='stats_import'):
+        deferred=st.session_state.setdefault('stats_deferred_scorecards',{})
+        pending=[r for r in opts.values() if r['id'] not in deferred]
+        retry=[r for r in opts.values() if r['id'] in deferred]
+        st.write(f'{len({r["match_id"] for r in pending})} outstanding matches ready to import')
+        st.caption('Imports each missing match once, even when it contains two HBCC teams. Previously stored scorecards are not reimported. Leave this page open; completed imports are saved immediately.')
+        if st.button('Import all outstanding scorecards',disabled=not pending,key='stats_import_all'):
+            run_import(sorted(pending,key=lambda x:(x['match_date'],x['match_id'],x['team_id'])),False)
+        selected=st.multiselect('Optional: select individual scorecards',list(opts),format_func=lambda k:f"{opts[k]['match_date']} · {opts[k]['team']} · {opts[k]['match_id'][:8]}",key='stats_import_selection')
+        if st.button('Import selected scorecards',disabled=not selected,key='stats_import'):
             run_import([opts[k] for k in selected],False)
-        if r.button('Import next 5 scorecards',disabled=not opts,key='stats_import_next'):
-            batch=sorted(opts.values(),key=lambda x:(x['match_date'],x['match_id'],x['team_id']))[:5]
-            run_import(batch,False)
+        if retry:
+            st.warning(f'{len(retry)} club-side scorecards were deferred because validation failed or a match was not final. They remain outstanding; no previous data was overwritten.')
+            st.dataframe([{'Date':r['match_date'],'Team':r['team'],'Reason':deferred[r['id']]} for r in retry],hide_index=True,use_container_width=True)
+            if st.button('Retry deferred scorecards',key='stats_import_retry'):
+                run_import(retry,False)
     with st.expander('3. Refresh corrected scorecards',expanded=False):
         # Explicit final scorecard refresh bypasses only this match's cache.
         opts={r['id']:r for r in chosen}
@@ -486,19 +560,14 @@ def manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions
         ids=sorted(opts,key=lambda k:(0 if split_warnings(opts[k]['payload'].get('warnings'))[0] else 1 if split_warnings(opts[k]['payload'].get('warnings'))[1] else 2,opts[k]['match_date']))
         selected=st.selectbox('Imported scorecard to inspect',ids,format_func=lambda k:f"{opts[k]['match_date']} · {opts[k]['team']}",index=0 if ids else None,key='stats_diagnostic_match')
         if st.button('Inspect this scorecard',disabled=selected is None,key='stats_diagnostic_run'):
-            now=time.monotonic()
-            if now-st.session_state.get('stats_last_batch',-1e9)<15:
-                st.warning('Wait at least 15 seconds before another request.')
-            else:
-                st.session_state['stats_last_batch']=now
-                try:
-                    record=opts[selected]
-                    with st.spinner('Inspecting one scorecard...'):
-                        detail,observed=fetch_detail(record['match_id'],force=False)
-                        report=scorecard_diagnostic(detail,record,observed)
-                    st.session_state['stats_diagnostic_report']=(selected,report)
-                except Exception as exc:
-                    st.error('Diagnostic failed: '+str(exc))
+            try:
+                record=opts[selected]
+                with st.spinner('Inspecting one scorecard...'):
+                    detail,observed=paced_fetch(fetch_detail,record['match_id'],force=False)
+                    report=scorecard_diagnostic(detail,record,observed)
+                st.session_state['stats_diagnostic_report']=(selected,report)
+            except Exception as exc:
+                st.error('Diagnostic failed: '+str(exc))
         cached=st.session_state.get('stats_diagnostic_report')
         if cached and cached[0]==selected:
             report=cached[1]
@@ -509,7 +578,8 @@ def manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions
             st.json(summary)
             st.download_button('Download scorecard diagnostic JSON',json.dumps(report,indent=2,ensure_ascii=False),'hbcc_scorecard_diagnostic.json','application/json',key='stats_diagnostic_download')
     if st.session_state.get('stats_action_result'):
-        st.info(st.session_state['stats_action_result'])
+        if st.session_state.get('stats_action_failed'): st.error(st.session_state['stats_action_result'])
+        else: st.info(st.session_state['stats_action_result'])
     with st.expander(f'Data quality warnings ({len({r["match_id"] for r,_ in quality})} matches)'):
         st.caption('Issues needing review, such as missing lineups, dismissal statuses or delivery totals.')
         if not quality: st.success('No calculation or coverage warnings recorded for the imported scorecards in this selection.')
@@ -525,25 +595,19 @@ def manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions
         if exclusions: st.caption('Lineup and scorecard rows may refer to the same individual. These counts must not be added together as unique players.')
 
 def run_import(rows,force):
-    # No retry storm. A manual batch makes no more than five calls; stop on first error.
-    now=time.monotonic()
-    if now-st.session_state.get('stats_last_batch',-1e9)<15:
-        st.warning('Wait at least 15 seconds before another import or refresh.'); return
-    st.session_state['stats_last_batch']=now
-    n=0; error=''
-    details={}
-    for i,r in enumerate(rows):
-        try:
-            mid=r['match_id']
-            if mid not in details:
-                details[mid]=fetch_detail(mid,force=force)
-            detail,observed=details[mid]
-            fixture=dict(id=mid,team_id=r['team_id'],grade=r['team'],category=r['category'],date=r['match_date'])
-            observe(detail,fixture,observed)
-            n+=1
-        except Exception as exc:
-            error=f' Stopped on {r["team"]}: {exc}. Previous snapshots retained.'; break
-        if i<len(rows)-1: time.sleep(1.2)
+    total=len({r['match_id'] for r in rows})
+    if not total: return
+    bar=st.progress(0.0)
+    status=st.empty()
+    status.write(f'Importing {total} match scorecards sequentially...')
+    def progress(done,total,mid):
+        bar.progress(done/total)
+        status.write(f'Processed {done} of {total} matches · {mid[:8]}')
+    done,total,saved,skipped,failure=scorecard_queue(rows,force,progress)
     db_rows.clear()
-    st.session_state['stats_action_result']=f'Processed {n} of {len(rows)} selected scorecards.'+error
+    message=f'Processed {done} of {total} matches. {saved} club-side records accepted.'
+    if skipped: message+=f' {skipped} club-side records deferred for review.'
+    if failure: message+=' Stopped on error: '+failure+' Previous successful imports retained. Resume to process remaining scorecards.'
+    st.session_state['stats_action_result']=message
+    st.session_state['stats_action_failed']=bool(failure)
     st.rerun()
