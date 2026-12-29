@@ -224,7 +224,7 @@ def extract(detail, fixture, observed_at):
     if any(x['balls'] is None for x in bowls): warnings.append('Some bowling legal-ball totals missing.')
     return {**base,'payload':dict(players=players,batting=bats,bowling=bowls,warnings=sorted(set(warnings)))}
 
-def leaderboards(rows, categories=CATEGORIES, minimum=1, bat_sort='Runs', bowl_sort='Wickets', *, min_runs=0, min_wickets=0, min_bat_innings=1, min_bowl_innings=1, min_bowl_overs=0):
+def leaderboards(rows, categories=CATEGORIES, minimum=1, bat_sort='Runs', bowl_sort='Wickets', *, min_runs=0, min_wickets=0, min_bat_innings=1, min_bowl_innings=1, min_bowl_overs=0, limit=10):
     players={}; bat=[]; bowl=[]
     for match in sorted(rows,key=lambda r:(r['match_date'],r['id'])):
         if match['status']!='completed' or match['category'] not in categories: continue
@@ -264,20 +264,21 @@ def leaderboards(rows, categories=CATEGORIES, minimum=1, bat_sort='Runs', bowl_s
             deliveries=sum(verified)
             complete=len(verified)==len(o)
             sr=div(deliveries,w) if complete else None
+            economy=div(r*6,deliveries) if complete else None
             # A whole-over minimum uses legal balls, not decimal overs.
             # Known deliveries are a conservative lower bound if some are missing.
             if w>=min_wickets and len(o)>=min_bowl_innings and deliveries>=6*min_bowl_overs:
                 overs=f'{deliveries//6}.{deliveries%6}'+('' if complete else '+') if verified else None
-                bowling.append({**common,'Innings':len(o),'Overs bowled':overs,'Wickets':w,'Strike rate':sr,'Average':div(r,w),'_overs_balls':deliveries if complete else None})
+                bowling.append({**common,'Innings':len(o),'Overs bowled':overs,'Wickets':w,'Strike rate':sr,'Average':div(r,w),'Economy rate':economy,'_overs_balls':deliveries if complete else None})
     def rank(items,key,lower=False,secondary='Runs'):
         vals=[r for r in items if r[key] is not None]
         vals.sort(key=lambda r:((r[key] if lower else -r[key]),-r[secondary],-r['Matches played'],r['Player'].casefold()))
-        return vals[:10]
+        return vals[:limit]
     batting=rank(batting,bat_sort)
-    bowling=rank(bowling,'_overs_balls' if bowl_sort=='Overs bowled' else bowl_sort,bowl_sort in ('Strike rate','Average'),'Wickets')
+    bowling=rank(bowling,'_overs_balls' if bowl_sort=='Overs bowled' else bowl_sort,bowl_sort in ('Strike rate','Average','Economy rate'),'Wickets')
     for row in bowling: row.pop('_overs_balls',None)
-    scores=sorted(bat,key=lambda r:(-r['runs'],r['dismissal']!='notout',r['Date'],r['Player']))[:10]
-    figures=sorted((r for r in bowl if r['wickets']>0),key=lambda r:(-r['wickets'],r['runs'],r['Date'],r['Player']))[:10]
+    scores=sorted(bat,key=lambda r:(-r['runs'],r['dismissal']!='notout',r['Date'],r['Player']))[:limit]
+    figures=sorted((r for r in bowl if r['wickets']>0),key=lambda r:(-r['wickets'],r['runs'],r['Date'],r['Player']))[:limit]
     return {'Batting':batting,'Bowling':bowling,
         'Best scores':[{'Player':r['Player'],'Score':str(r['runs'])+('*' if r['dismissal']=='notout' else ''),'Team':r['Team'],'Date':r['Date'],'Innings':r['innings'],'Match ID':r['Match ID']} for r in scores],
         'Best figures':[{'Player':r['Player'],'Figures':f"{r['wickets']}/{r['runs']}",'Team':r['Team'],'Date':r['Date'],'Innings':r['innings'],'Match ID':r['Match ID']} for r in figures]}

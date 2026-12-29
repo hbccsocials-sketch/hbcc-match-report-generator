@@ -349,7 +349,10 @@ def render():
     if start>end:
         st.error('From date must be on or before To date.'); return
     categories=st.multiselect('Team categories',list(cs.CATEGORIES),default=list(cs.CATEGORIES),key='stats_categories')
-    minimum=st.number_input('Minimum matches played — cumulative leaderboards',min_value=1,max_value=500,value=5,step=1,key='stats_minimum')
+    minimum_col,display_col=st.columns(2)
+    minimum=minimum_col.number_input('Minimum matches played — cumulative leaderboards',min_value=1,max_value=500,value=5,step=1,key='stats_minimum')
+    shown=display_col.selectbox('Leaderboard size',['Top 5','Top 10','Top 15','Top 20','Top 25','Top 50','Top 100','All'],index=1,key='stats_leaderboard_size')
+    limit=None if shown=='All' else int(shown.split()[1])
     try:
         records=db_rows('hbcc_stats_matches',str(start),str(end))
         manifest=db_rows('hbcc_stats_fixtures',str(start),str(end))
@@ -390,11 +393,11 @@ def render():
                 min_bat_innings=innings_col.number_input('Minimum batting innings',min_value=1,value=1,step=1,key='stats_min_bat_innings')
             if label=='Bowling':
                 rank_col,wickets_col,innings_col,overs_col=st.columns(4)
-                bowl_sort=rank_col.selectbox('Rank by',['Wickets','Matches played','Strike rate','Average','Overs bowled'],key='stats_bowl_rank')
+                bowl_sort=rank_col.selectbox('Rank by',['Wickets','Matches played','Strike rate','Average','Economy rate','Overs bowled'],key='stats_bowl_rank')
                 min_wickets=wickets_col.number_input('Minimum wickets',min_value=0,value=0,step=1,key='stats_min_wickets')
                 min_bowl_innings=innings_col.number_input('Minimum bowling innings',min_value=1,value=1,step=1,key='stats_min_bowl_innings')
                 min_bowl_overs=overs_col.number_input('Minimum overs bowled',min_value=0,value=0,step=1,key='stats_min_bowl_overs')
-            result=cs.leaderboards(rankable,categories,int(minimum),bat_sort,bowl_sort,min_runs=int(min_runs),min_wickets=int(min_wickets),min_bat_innings=int(min_bat_innings),min_bowl_innings=int(min_bowl_innings),min_bowl_overs=int(min_bowl_overs))[label]
+            result=cs.leaderboards(rankable,categories,int(minimum),bat_sort,bowl_sort,min_runs=int(min_runs),min_wickets=int(min_wickets),min_bat_innings=int(min_bat_innings),min_bowl_innings=int(min_bowl_innings),min_bowl_overs=int(min_bowl_overs),limit=limit)[label]
             rows=[]
             for pos,row in enumerate(result,1):
                 rows.append({'Rank':pos,**{k:(round(v,2) if isinstance(v,float) else v) for k,v in row.items()}})
@@ -405,7 +408,7 @@ def render():
             if label=='Batting':
                 st.caption('Strike rate uses only innings with reliable balls faced; both runs and balls from incomplete innings are excluded from that rate. SR innings used shows included/total batting innings. Minimum innings and runs use all recorded batting innings, not only the strike-rate subset. Did-not-bat rows do not count as batting innings. Total runs and matches still include all valid recorded performances. Averages remain undefined if a dismissal is unknown. Undefined metrics are excluded when ranking by them.')
             elif label=='Bowling':
-                st.caption('Undefined averages/strike rates are excluded when ranking by those metrics. Averages and rates use cumulative totals; lower is better for bowling. Minimum innings counts innings in which the player bowled. Minimum overs uses verified legal deliveries in whole overs. Overs are shown in cricket notation (e.g. 10.4 is ten overs and four balls); + denotes an incomplete total. Ranking by overs excludes incomplete totals.')
+                st.caption('Undefined averages, strike rates and economy rates are excluded when ranking by those metrics. Economy rate is total runs conceded × 6 ÷ legal balls bowled; it is unavailable if delivery totals are incomplete or zero. Averages and rates use cumulative totals; lower is better for bowling. Minimum innings counts innings in which the player bowled. Minimum overs uses verified legal deliveries in whole overs. Overs are shown in cricket notation (e.g. 10.4 is ten overs and four balls); + denotes an incomplete total. Ranking by overs excludes incomplete totals.')
             else: st.caption('Single innings performances; minimum matches, runs, wickets, innings and overs filters do not apply.')
     with tabs[4]:
         manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions,records)
