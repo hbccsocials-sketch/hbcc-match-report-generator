@@ -65,14 +65,23 @@ def person(row):
     return pid, n
 
 def dismissal(row):
-    text = norm(row.get('dismissalText') or row.get('dismissalType') or row.get('howOut'))
-    if text in ('dnb','didnotbat','didnotbatyet','absent','absenthurt'): return 'dnb'
-    if text in ('no','notout','rtno','retirednotout','retiredhurt'): return 'notout'
+    # Verified public response has dismissalType (e.g. "LBW") as well as
+    # dismissalText (e.g. "lbw: [bowler]"). Prefer the structured enum.
+    def classify(value):
+        text=norm(value)
+        if text in ('dnb','didnotbat','didnotbatyet','absent','absenthurt'): return 'dnb'
+        if text in ('no','notout','rtno','retirednotout','retiredhurt'): return 'notout'
+        if text in ('b','c','lbw','ro','st','hw','rtout','caught','bowled','runout','stumped','hitwicket','retiredout','timedout','obstructingthefield','handledtheball','hitballtwice','caughtandbowled','caughtbowled'):
+            return 'out'
+        if any(text.startswith(x) for x in ('caught','bowled','legbefore','runout','stumped','hitwicket','retiredout','cby','bby')): return 'out'
+        if re.match(r'^\s*(?:c|b|st|lbw|ro|hw)\s*:',str(value or '').lower()): return 'out'
+        return 'unknown'
+    for key in ('dismissalType','dismissalText','howOut'):
+        result=classify(row.get(key))
+        if result!='unknown': return result
+    # Boolean flags are only a fallback; a DNB row can have isOut=false.
     if isinstance(row.get('isOut'), bool): return 'out' if row['isOut'] else 'notout'
     if isinstance(row.get('isNotOut'), bool): return 'notout' if row['isNotOut'] else 'out'
-    if text in ('b','c','lbw','ro','st','hw','rtout','caught','bowled','runout','stumped','hitwicket','retiredout','timedout','obstructingthefield','handledtheball','hitballtwice') or any(text.startswith(x) for x in ('caught','bowled','legbefore','runout','stumped','hitwicket','retiredout','cby','bby')):
-        return 'out'
-    if re.match(r'^c:|^b:|^st:', str(row.get('dismissalText','')).lower().strip()): return 'out'
     return 'unknown'
 
 def walk(value):
@@ -137,20 +146,43 @@ def extract(detail, fixture, observed_at):
     if status=='cancelled':
         return {**base,'payload':{'players':{},'batting':[],'bowling':[],'warnings':[]}}
     players={}; bats=[]; bowls=[]; warnings=[]; seen=set(); innings_count=0
+    roster_names={}
     def add(row):
         p=person(row)
-        if p: players[p[0]]=p[1]
+        if p: players[p[0]]=roster_names.get(p[0],p[1])
         return p
-    # An explicit playing lineup may contain participants who never batted/bowled.
+    # The verified response has root.teams[].players and a distinct
+    # nonPlayingMembers list. In that shape "players" is the match lineup,
+    # not a general club squad. Never infer a lineup from generic squads.
+    team=team_map[tid]
     roster=False
-    for key in ('lineup','lineUp','playingXI','selectedPlayers','teamSelection','teamSelections','selectedParticipants'):
-        rows=team_map[tid].get(key)
-        if isinstance(rows,dict):
-            rows=next((rows.get(k) for k in ('players','participants','selectedPlayers') if isinstance(rows.get(k),list)),None)
-        if isinstance(rows,list) and rows:
-            roster=True
-            for row in rows: add(row)
+    roster_unidentified=0
+    if isinstance(team.get('players'),list) and team['players'] and isinstance(team.get('nonPlayingMembers'),list):
+        lineup=team['players']
+        roster=True
+        for row in lineup:
+            p=person(row)
+            if p:
+                roster_names[p[0]]=p[1]
+                players[p[0]]=p[1]
+            else: roster_unidentified+=1
+    else:
+        for key in ('lineup','lineUp','playingXI','selectedPlayers','teamSelection','teamSelections','selectedParticipants'):
+            rows=team.get(key)
+            if isinstance(rows,dict):
+                rows=next((rows.get(k) for k in ('players','participants','selectedPlayers') if isinstance(rows.get(k),list)),None)
+            if isinstance(rows,list) and rows:
+                roster=True
+                for row in rows:
+                    p=person(row)
+                    if p:
+                        roster_names[p[0]]=p[1]
+                        players[p[0]]=p[1]
+                    else: roster_unidentified+=1
+                # Prefer a single explicit lineup over merging duplicate selections.
+                break
     if not roster: warnings.append('No explicit playing XI; matches played based on scorecard participation.')
+    if roster_unidentified: warnings.append(f'{roster_unidentified} masked or unidentified playing-lineup rows excluded.')
     skipped=0
     for inn in walk(detail):
         if not isinstance(inn.get('batting'),list) or not isinstance(inn.get('bowling'),list): continue
