@@ -382,9 +382,19 @@ def render():
     for i,label in enumerate(('Batting','Bowling','Best scores','Best figures')):
         with tabs[i]:
             bat_sort='Runs'; bowl_sort='Wickets'
-            if label=='Batting': bat_sort=st.selectbox('Rank by',['Runs','Matches played','Strike rate','Average'],key='stats_bat_rank')
-            if label=='Bowling': bowl_sort=st.selectbox('Rank by',['Wickets','Matches played','Strike rate','Average'],key='stats_bowl_rank')
-            result=cs.leaderboards(rankable,categories,int(minimum),bat_sort,bowl_sort)[label]
+            min_runs=0; min_wickets=0; min_bat_innings=1; min_bowl_innings=1; min_bowl_overs=0
+            if label=='Batting':
+                rank_col,runs_col,innings_col=st.columns(3)
+                bat_sort=rank_col.selectbox('Rank by',['Runs','Matches played','Strike rate','Average'],key='stats_bat_rank')
+                min_runs=runs_col.number_input('Minimum runs',min_value=0,value=0,step=1,key='stats_min_runs')
+                min_bat_innings=innings_col.number_input('Minimum batting innings',min_value=1,value=1,step=1,key='stats_min_bat_innings')
+            if label=='Bowling':
+                rank_col,wickets_col,innings_col,overs_col=st.columns(4)
+                bowl_sort=rank_col.selectbox('Rank by',['Wickets','Matches played','Strike rate','Average','Overs bowled'],key='stats_bowl_rank')
+                min_wickets=wickets_col.number_input('Minimum wickets',min_value=0,value=0,step=1,key='stats_min_wickets')
+                min_bowl_innings=innings_col.number_input('Minimum bowling innings',min_value=1,value=1,step=1,key='stats_min_bowl_innings')
+                min_bowl_overs=overs_col.number_input('Minimum overs bowled',min_value=0,value=0,step=1,key='stats_min_bowl_overs')
+            result=cs.leaderboards(rankable,categories,int(minimum),bat_sort,bowl_sort,min_runs=int(min_runs),min_wickets=int(min_wickets),min_bat_innings=int(min_bat_innings),min_bowl_innings=int(min_bowl_innings),min_bowl_overs=int(min_bowl_overs))[label]
             rows=[]
             for pos,row in enumerate(result,1):
                 rows.append({'Rank':pos,**{k:(round(v,2) if isinstance(v,float) else v) for k,v in row.items()}})
@@ -393,10 +403,10 @@ def render():
                 st.dataframe(rows,use_container_width=True,hide_index=True)
                 st.download_button('Download CSV',csv_bytes(rows),f'hbcc_{label.lower().replace(" ","_")}_{start}_{end}.csv','text/csv',key='stats_csv_'+label)
             if label=='Batting':
-                st.caption('Strike rate uses only innings with reliable balls faced; both runs and balls from incomplete innings are excluded from that rate. SR innings used shows included/total batting innings. Total runs and matches still include all valid recorded performances. Averages remain undefined if a dismissal is unknown. Undefined metrics are excluded when ranking by them.')
+                st.caption('Strike rate uses only innings with reliable balls faced; both runs and balls from incomplete innings are excluded from that rate. SR innings used shows included/total batting innings. Minimum innings and runs use all recorded batting innings, not only the strike-rate subset. Did-not-bat rows do not count as batting innings. Total runs and matches still include all valid recorded performances. Averages remain undefined if a dismissal is unknown. Undefined metrics are excluded when ranking by them.')
             elif label=='Bowling':
-                st.caption('Undefined averages/strike rates are excluded when ranking by those metrics. Averages and rates use cumulative totals; lower is better for bowling.')
-            else: st.caption('Single innings performances; minimum matches does not apply.')
+                st.caption('Undefined averages/strike rates are excluded when ranking by those metrics. Averages and rates use cumulative totals; lower is better for bowling. Minimum innings counts innings in which the player bowled. Minimum overs uses verified legal deliveries in whole overs. Overs are shown in cricket notation (e.g. 10.4 is ten overs and four balls); + denotes an incomplete total. Ranking by overs excludes incomplete totals.')
+            else: st.caption('Single innings performances; minimum matches, runs, wickets, innings and overs filters do not apply.')
     with tabs[4]:
         manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions,records)
 
