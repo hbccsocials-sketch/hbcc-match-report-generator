@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import requests
 import streamlit as st
+import stats_ui
 from google import genai
 from google.genai import types
 
@@ -740,12 +741,35 @@ def grade_matches(grade_id):
     )
 
 
-def match_detail(mid):
-    return fetch(
-        f"{BASE}/matches/{mid}"
-        "?responseModifier=includeScorecard"
-        "&jsconfig=eccn%3Atrue"
+@st.cache_data(ttl=600, show_spinner=False, max_entries=512)
+def _observed_match_detail(mid):
+    # Same endpoint and request count as before; retain the actual fetch time
+    # so a cached old response cannot overwrite a newer database snapshot.
+    response = requests.get(
+        f"{BASE}/matches/{mid}?responseModifier=includeScorecard&jsconfig=eccn%3Atrue",
+        headers=HEADERS, timeout=(5,18)
     )
+    response.raise_for_status()
+    return response.json(), datetime.now(timezone.utc).isoformat()
+
+
+def stats_detail_fetch(mid, force=False):
+    if not UUID.fullmatch(str(mid)):
+        raise ValueError("Invalid match UUID")
+    if force:
+        _observed_match_detail.clear(mid)
+    return _observed_match_detail(mid)
+
+
+def match_detail(mid, fixture=None):
+    detail, observed = stats_detail_fetch(mid)
+    # Opportunistic snapshot only: no extra PlayCricket request. The optional
+    # statistics feature must never interrupt existing report generation.
+    try:
+        stats_ui.opportunistic(detail, mid, observed, fixture)
+    except Exception:
+        pass
+    return detail
 
 
 def match_balls(mid):
@@ -1566,7 +1590,7 @@ def ball_highlights(data):
 
 def report_data(fixture):
     detail = match_detail(
-        fixture["id"]
+        fixture["id"], fixture=fixture
     )
 
     summary = (
@@ -2597,7 +2621,7 @@ sb_load_once()
 
 def global_admin_panel():
     st.markdown("### Admin mode")
-    secret=str(st.secrets.get("TEMPLATE_ADMIN_PASSWORD", "HBCC1947"))
+    secret=str(st.secrets.get("TEMPLATE_ADMIN_PASSWORD", ""))
     if not secret:
         st.warning("Add TEMPLATE_ADMIN_PASSWORD to Streamlit Secrets to enable admin mode.")
         return
@@ -3256,7 +3280,7 @@ def results_scorecard_defaults(fixture):
             '_fixture_status': str(fixture.get('status') or ''), '_match_status': '',
             **{f'{kind}{i}_{field}': '' for kind in ('bat','ball') for i in (1,2) for field in ('name','figures')}}
     try:
-        detail = match_detail(fixture['id'])
+        detail = match_detail(fixture['id'], fixture=fixture)
         summary = detail.get('matchSummary') or {}
         if not isinstance(summary,dict): summary={}
         data['outcome'] = str(summary.get('resultText') or detail.get('resultText') or '')
@@ -3915,6 +3939,10 @@ for line in additional.splitlines():
 # HEADER AND PROGRESS
 # ============================================================
 
+stats_ui.configure(sb_ready, sb_request, sb_upsert, GRADES, grade_matches,
+                   collect_matches, fixture_from, stats_detail_fetch,
+                   scheduled_match_dates, teams_of)
+
 st.markdown(
     '<div class="hbcc-hero">'
     '<div class="hbcc-eyebrow">'
@@ -3937,6 +3965,12 @@ with admin_status:
         st.caption("Admin access unlocked")
 if st.session_state.get("global_admin_view",False):
     global_admin_panel()
+    st.stop()
+
+studio_section = st.radio("Workspace", ["Content Studio", "Club Statistics"],
+                          horizontal=True, key="hbcc_studio_section")
+if studio_section == "Club Statistics":
+    stats_ui.render()
     st.stop()
 
 stage = st.session_state.workflow
