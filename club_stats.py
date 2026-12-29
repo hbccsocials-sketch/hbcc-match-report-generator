@@ -247,11 +247,16 @@ def leaderboards(rows, categories=CATEGORIES, minimum=1, bat_sort='Runs', bowl_s
         b=p['bat']; o=p['bowl']
         if b:
             runs=sum(x['runs'] for x in b)
-            balls=sum(x['balls'] for x in b if x['balls'] is not None)
+            # Strike rate uses only innings with usable deliveries. Exclude
+            # both the runs and balls of incomplete innings from the ratio,
+            # not from total runs, match counts or batting average.
+            sr_innings=[x for x in b if num(x['balls']) is not None and not (num(x['balls'])==0 and x['runs']>0)]
+            sr_runs=sum(x['runs'] for x in sr_innings)
+            sr_balls=sum(num(x['balls']) for x in sr_innings)
             outs=sum(x['dismissal']=='out' for x in b)
-            sr=div(runs*100,balls) if all(x['balls'] is not None for x in b) else None
+            sr=div(sr_runs*100,sr_balls)
             avg=div(runs,outs) if all(x['dismissal']!='unknown' for x in b) else None
-            batting.append({**common,'Runs':runs,'Strike rate':sr,'Average':avg})
+            batting.append({**common,'Runs':runs,'Strike rate':sr,'Average':avg,'SR innings used':f'{len(sr_innings)}/{len(b)}'})
         if o:
             w=sum(x['wickets'] for x in o); r=sum(x['runs'] for x in o)
             sr=div(sum(x['balls'] for x in o if x['balls'] is not None),w) if all(x['balls'] is not None for x in o) else None

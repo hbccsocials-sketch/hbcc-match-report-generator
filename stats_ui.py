@@ -392,7 +392,9 @@ def render():
             else:
                 st.dataframe(rows,use_container_width=True,hide_index=True)
                 st.download_button('Download CSV',csv_bytes(rows),f'hbcc_{label.lower().replace(" ","_")}_{start}_{end}.csv','text/csv',key='stats_csv_'+label)
-            if label in ('Batting','Bowling'):
+            if label=='Batting':
+                st.caption('Strike rate uses only innings with reliable balls faced; both runs and balls from incomplete innings are excluded from that rate. SR innings used shows included/total batting innings. Total runs and matches still include all valid recorded performances. Averages remain undefined if a dismissal is unknown. Undefined metrics are excluded when ranking by them.')
+            elif label=='Bowling':
                 st.caption('Undefined averages/strike rates are excluded when ranking by those metrics. Averages and rates use cumulative totals; lower is better for bowling.')
             else: st.caption('Single innings performances; minimum matches does not apply.')
     with tabs[4]:
