@@ -308,6 +308,29 @@ def scorecard_diagnostic(detail, record, observed_at):
             'response_observed_at':observed_at,'verified_team_count':len(tm),'stored_summary':{'players':len(old.get('players',{})),'batting_rows':len(old.get('batting',[])),'bowling_rows':len(old.get('bowling',[])),'warnings':old.get('warnings',[])},
             'current_parser_summary':result,'innings_checks':row_checks,'response_schema':objects}
 
+# Classify only the two explicit parser messages for excluded identities.
+# Anything unexpected remains a data-quality warning rather than being hidden.
+PLAYER_EXCLUSION_MESSAGE=re.compile(r'^\d+ masked or unidentified (?:playing-lineup|scorecard) rows excluded\.$')
+
+def split_warnings(messages):
+    quality=[]; exclusions=[]
+    for message in messages or []:
+        if not isinstance(message,str):
+            quality.append(str(message))
+        elif PLAYER_EXCLUSION_MESSAGE.fullmatch(message.strip()):
+            exclusions.append(message)
+        else:
+            quality.append(message)
+    return quality,exclusions
+
+def warning_groups(records):
+    quality=[]; exclusions=[]
+    for record in records:
+        q,e=split_warnings(record.get('payload',{}).get('warnings',[]))
+        if q: quality.append((record,q))
+        if e: exclusions.append((record,e))
+    return quality,exclusions
+
 def render():
     st.header('Club Statistics')
     st.caption('HBCC only · rankings calculated from stored match performances · no PlayCricket requests when changing filters')
@@ -341,11 +364,13 @@ def render():
     def timestamp(value):
         return datetime.fromisoformat(str(value).replace('Z','+00:00'))
     conflicting=[r for r in active if r['id'] in cancelled_discovery and timestamp(cancelled_discovery[r['id']]['checked_at'])>=timestamp(r['observed_at'])]
-    warnings=[x for x in active if x['payload'].get('warnings')]
-    c1,c2,c3=st.columns(3)
+    quality,exclusions=warning_groups(active)
+    c1,c2,c3,c4=st.columns(4)
     c1.metric('Imported matches',len({x['match_id'] for x in active}))
     c2.metric('Known outstanding scorecards',len({x['id'] for x in missing}))
-    c3.metric('Records with data warnings',len(warnings))
+    c3.metric('Matches with data warnings',len({r['match_id'] for r,_ in quality}))
+    c4.metric('Matches with player exclusions',len({r['match_id'] for r,_ in exclusions}))
+    st.caption('Player exclusions are reported separately: masked or unidentified rows are omitted from rankings. Counts are unique matches, not players.')
     if active: st.caption('Latest scorecard observation: '+max(x['observed_at'] for x in active))
     if conflicting: st.error(f'{len(conflicting)} stored completed records now have a cancelled fixture status. Refresh those matches before publishing; conflicting records are excluded from rankings.')
     conflict_ids={r['id'] for r in conflicting}
@@ -371,9 +396,9 @@ def render():
                 st.caption('Undefined averages/strike rates are excluded when ranking by those metrics. Averages and rates use cumulative totals; lower is better for bowling.')
             else: st.caption('Single innings performances; minimum matches does not apply.')
     with tabs[4]:
-        manage(mappings,known,missing,chosen,start,end,categories,warnings,records)
+        manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions,records)
 
-def manage(mappings,known,missing,chosen,start,end,categories,warnings,all_records):
+def manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions,all_records):
     st.subheader('Data management')
     st.caption('No automatic polling. An existing report can capture its already-fetched scorecard. Imports below are user-triggered and deliberately small; do not run repetitive batches without checking API permissions and limits.')
     if st.session_state.get('hbcc_stats_last_capture_error'):
@@ -458,7 +483,7 @@ def manage(mappings,known,missing,chosen,start,end,categories,warnings,all_recor
     with st.expander('4. Validate a scorecard (diagnostic)',expanded=False):
         st.caption('Read-only. Checks the actual response schema for one imported match using the existing 10-minute scorecard cache. At most one request if not cached. No database writes or raw player details in the diagnostic file.')
         opts={r['id']:r for r in chosen if r.get('status')=='completed'}
-        ids=sorted(opts,key=lambda k:(0 if opts[k]['team']=="Men's 1st XI" and opts[k]['payload'].get('warnings') else 1 if opts[k]['payload'].get('warnings') else 2,opts[k]['match_date']))
+        ids=sorted(opts,key=lambda k:(0 if split_warnings(opts[k]['payload'].get('warnings'))[0] else 1 if split_warnings(opts[k]['payload'].get('warnings'))[1] else 2,opts[k]['match_date']))
         selected=st.selectbox('Imported scorecard to inspect',ids,format_func=lambda k:f"{opts[k]['match_date']} · {opts[k]['team']}",index=0 if ids else None,key='stats_diagnostic_match')
         if st.button('Inspect this scorecard',disabled=selected is None,key='stats_diagnostic_run'):
             now=time.monotonic()
@@ -477,14 +502,27 @@ def manage(mappings,known,missing,chosen,start,end,categories,warnings,all_recor
         cached=st.session_state.get('stats_diagnostic_report')
         if cached and cached[0]==selected:
             report=cached[1]
-            st.json(report['current_parser_summary'])
+            summary=dict(report['current_parser_summary'])
+            if 'warnings' in summary:
+                q,e=split_warnings(summary.pop('warnings'))
+                summary.update(data_warnings=q,player_exclusions=e)
+            st.json(summary)
             st.download_button('Download scorecard diagnostic JSON',json.dumps(report,indent=2,ensure_ascii=False),'hbcc_scorecard_diagnostic.json','application/json',key='stats_diagnostic_download')
     if st.session_state.get('stats_action_result'):
         st.info(st.session_state['stats_action_result'])
-    with st.expander('Data warnings'):
-        for x in warnings:
+    with st.expander(f'Data quality warnings ({len({r["match_id"] for r,_ in quality})} matches)'):
+        st.caption('Issues needing review, such as missing lineups, dismissal statuses or delivery totals.')
+        if not quality: st.success('No calculation or coverage warnings recorded for the imported scorecards in this selection.')
+        for x,messages in quality:
             st.write(f"{x['match_date']} · {x['team']} · {x['match_id']}")
-            st.write('; '.join(x['payload']['warnings']))
+            st.warning('; '.join(messages))
+    with st.expander(f'Player exclusions ({len({r["match_id"] for r,_ in exclusions})} matches)'):
+        st.caption('Masked names or missing player identifiers. These rows are excluded to avoid misattributing player statistics; missing identifiers are not necessarily a privacy setting.')
+        if not exclusions: st.info('No masked or unidentified player exclusions recorded.')
+        for x,messages in exclusions:
+            st.write(f"{x['match_date']} · {x['team']} · {x['match_id']}")
+            st.info('; '.join(messages))
+        if exclusions: st.caption('Lineup and scorecard rows may refer to the same individual. These counts must not be added together as unique players.')
 
 def run_import(rows,force):
     # No retry storm. A manual batch makes no more than five calls; stop on first error.
