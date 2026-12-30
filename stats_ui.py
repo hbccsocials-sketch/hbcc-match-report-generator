@@ -331,6 +331,23 @@ def warning_groups(records):
         if e: exclusions.append((record,e))
     return quality,exclusions
 
+def normalize_player_name(value):
+    return ' '.join(str(value or '').split()).casefold()
+
+def parse_player_search(query):
+    return {name for part in str(query or '').split(';')
+            if (name:=normalize_player_name(part))}
+
+def leaderboard_display_rows(results, names):
+    # Number the complete ranked leaderboard first. Search only the output,
+    # leaving original club ranks, overall statistics, and imports unchanged.
+    return [
+        {'Rank': pos, **{k: (round(v, 2) if isinstance(v, float) else v)
+                         for k, v in row.items()}}
+        for pos, row in enumerate(results, 1)
+        if not names or normalize_player_name(row.get('Player')) in names
+    ]
+
 def render():
     st.header('Club Statistics')
     st.caption('HBCC only · rankings calculated from stored match performances · no PlayCricket requests when changing filters')
@@ -381,6 +398,11 @@ def render():
     st.warning('Coverage is provisional: verified club directory listings and additional saved mappings are included only after scorecard import. Missing seasons, unlisted teams and unverified API pagination can leave gaps. Match counts use explicit lineups where available, otherwise verified scorecard participation. Multi-day matches are attributed to their first scheduled date.')
     if not categories:
         st.info('Select at least one team category.')
+    search=st.text_input('Search player full names',placeholder='Tracey Chong; Chris Beach',key='stats_player_search',
+                         help='Enter exact full names separated by semicolons. Capitalisation and extra spaces are ignored.')
+    search_names=parse_player_search(search)
+    if search_names:
+        st.caption('Showing matching players across all qualifying results, including those outside the selected Top N. Original ranks and all other filters are retained.')
     tabs=st.tabs(['Batting','Bowling','Best scores','Best figures','Data management'])
     for i,label in enumerate(('Batting','Bowling','Best scores','Best figures')):
         with tabs[i]:
@@ -397,11 +419,9 @@ def render():
                 min_wickets=wickets_col.number_input('Minimum wickets',min_value=0,value=0,step=1,key='stats_min_wickets')
                 min_bowl_innings=innings_col.number_input('Minimum bowling innings',min_value=1,value=1,step=1,key='stats_min_bowl_innings')
                 min_bowl_overs=overs_col.number_input('Minimum overs bowled',min_value=0,value=0,step=1,key='stats_min_bowl_overs')
-            result=cs.leaderboards(rankable,categories,int(minimum),bat_sort,bowl_sort,min_runs=int(min_runs),min_wickets=int(min_wickets),min_bat_innings=int(min_bat_innings),min_bowl_innings=int(min_bowl_innings),min_bowl_overs=int(min_bowl_overs),limit=limit)[label]
-            rows=[]
-            for pos,row in enumerate(result,1):
-                rows.append({'Rank':pos,**{k:(round(v,2) if isinstance(v,float) else v) for k,v in row.items()}})
-            if not rows: st.info('No qualifying stored performances.')
+            result=cs.leaderboards(rankable,categories,int(minimum),bat_sort,bowl_sort,min_runs=int(min_runs),min_wickets=int(min_wickets),min_bat_innings=int(min_bat_innings),min_bowl_innings=int(min_bowl_innings),min_bowl_overs=int(min_bowl_overs),limit=None if search_names else limit)[label]
+            rows=leaderboard_display_rows(result,search_names)
+            if not rows: st.info('No matching players qualify for the current filters.' if search_names else 'No qualifying stored performances.')
             else:
                 st.dataframe(rows,use_container_width=True,hide_index=True)
                 st.download_button('Download CSV',csv_bytes(rows),f'hbcc_{label.lower().replace(" ","_")}_{start}_{end}.csv','text/csv',key='stats_csv_'+label)
