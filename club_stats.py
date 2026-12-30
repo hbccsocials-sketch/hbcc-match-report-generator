@@ -214,8 +214,9 @@ def extract(detail, fixture, observed_at):
                 w=num(row.get('wicketsTaken')); r=num(row.get('runsConceded')); b=legal_balls(row)
                 if w is None or r is None:
                     raise ScorecardError('Visible bowling row lacks wickets or runs; existing snapshot retained')
-                if w==0 and r==0 and (b is None or b==0): continue
-                bowls.append(dict(player_id=p[0],innings=innings_count,wickets=w,runs=r,balls=b))
+                nb=num(row.get('noBalls'))
+                if w==0 and r==0 and (b is None or b==0) and not nb: continue
+                bowls.append(dict(player_id=p[0],innings=innings_count,wickets=w,runs=r,balls=b,no_balls=nb))
             for row in inn.get('fielding',[]) or []: add(row)
     if not innings_count: raise ScorecardError('No verified innings; existing record retained')
     if not players: raise ScorecardError('No visible identified players; existing record retained')
@@ -223,6 +224,13 @@ def extract(detail, fixture, observed_at):
     if any(x['balls'] is None or x['dismissal']=='unknown' for x in bats): warnings.append('Some batting rates or dismissal statuses missing.')
     if any(x['balls'] is None for x in bowls): warnings.append('Some bowling legal-ball totals missing.')
     return {**base,'payload':dict(players=players,batting=bats,bowling=bowls,warnings=sorted(set(warnings)))}
+
+def needs_no_balls_backfill(record):
+    # Only old snapshots lacking this field need a migration fetch.
+    # New snapshots with an explicit null reflect missing source data.
+    return record.get('status')=='completed' and any(
+        'no_balls' not in row for row in record.get('payload',{}).get('bowling',[])
+    )
 
 def leaderboards(rows, categories=CATEGORIES, minimum=1, bat_sort='Runs', bowl_sort='Wickets', *, min_runs=0, min_wickets=0, min_bat_innings=1, min_bowl_innings=1, min_bowl_overs=0, limit=10):
     players={}; bat=[]; bowl=[]
@@ -265,11 +273,13 @@ def leaderboards(rows, categories=CATEGORIES, minimum=1, bat_sort='Runs', bowl_s
             complete=len(verified)==len(o)
             sr=div(deliveries,w) if complete else None
             economy=div(r*6,deliveries) if complete else None
+            no_balls=[num(x.get('no_balls')) for x in o]
+            nb_total=sum(no_balls) if all(x is not None for x in no_balls) else None
             # A whole-over minimum uses legal balls, not decimal overs.
             # Known deliveries are a conservative lower bound if some are missing.
             if w>=min_wickets and len(o)>=min_bowl_innings and deliveries>=6*min_bowl_overs:
                 overs=f'{deliveries//6}.{deliveries%6}'+('' if complete else '+') if verified else None
-                bowling.append({**common,'Innings':len(o),'Overs bowled':overs,'Wickets':w,'Strike rate':sr,'Average':div(r,w),'Economy rate':economy,'_overs_balls':deliveries if complete else None})
+                bowling.append({**common,'Innings':len(o),'Overs bowled':overs,'Wickets':w,'Strike rate':sr,'Average':div(r,w),'Economy rate':economy,'No balls':nb_total,'_overs_balls':deliveries if complete else None})
     def rank(items,key,lower=False,secondary='Runs'):
         vals=[r for r in items if r[key] is not None]
         vals.sort(key=lambda r:((r[key] if lower else -r[key]),-r[secondary],-r['Matches played'],r['Player'].casefold()))

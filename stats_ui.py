@@ -393,7 +393,7 @@ def render():
                 min_bat_innings=innings_col.number_input('Minimum batting innings',min_value=1,value=1,step=1,key='stats_min_bat_innings')
             if label=='Bowling':
                 rank_col,wickets_col,innings_col,overs_col=st.columns(4)
-                bowl_sort=rank_col.selectbox('Rank by',['Wickets','Matches played','Strike rate','Average','Economy rate','Overs bowled'],key='stats_bowl_rank')
+                bowl_sort=rank_col.selectbox('Rank by',['Wickets','Matches played','Strike rate','Average','Economy rate','Overs bowled','No balls'],key='stats_bowl_rank')
                 min_wickets=wickets_col.number_input('Minimum wickets',min_value=0,value=0,step=1,key='stats_min_wickets')
                 min_bowl_innings=innings_col.number_input('Minimum bowling innings',min_value=1,value=1,step=1,key='stats_min_bowl_innings')
                 min_bowl_overs=overs_col.number_input('Minimum overs bowled',min_value=0,value=0,step=1,key='stats_min_bowl_overs')
@@ -408,7 +408,7 @@ def render():
             if label=='Batting':
                 st.caption('Strike rate uses only innings with reliable balls faced; both runs and balls from incomplete innings are excluded from that rate. SR innings used shows included/total batting innings. Minimum innings and runs use all recorded batting innings, not only the strike-rate subset. Did-not-bat rows do not count as batting innings. Total runs and matches still include all valid recorded performances. Averages remain undefined if a dismissal is unknown. Undefined metrics are excluded when ranking by them.')
             elif label=='Bowling':
-                st.caption('Undefined averages, strike rates and economy rates are excluded when ranking by those metrics. Economy rate is total runs conceded × 6 ÷ legal balls bowled; it is unavailable if delivery totals are incomplete or zero. Averages and rates use cumulative totals; lower is better for bowling. Minimum innings counts innings in which the player bowled. Minimum overs uses verified legal deliveries in whole overs. Overs are shown in cricket notation (e.g. 10.4 is ten overs and four balls); + denotes an incomplete total. Ranking by overs excludes incomplete totals.')
+                st.caption('Undefined averages, strike rates and economy rates are excluded when ranking by those metrics. Economy rate is total runs conceded × 6 ÷ legal balls bowled; it is unavailable if delivery totals are incomplete or zero. Averages and rates use cumulative totals; lower is better for bowling. Minimum innings counts innings in which the player bowled. Minimum overs uses verified legal deliveries in whole overs. Overs are shown in cricket notation (e.g. 10.4 is ten overs and four balls); + denotes an incomplete total. Ranking by overs excludes incomplete totals. No balls are summed from the scorecards; totals are blank and excluded from no-ball rankings if any bowling innings lack that field. No-ball rankings show highest totals first. Use Data management to backfill older scorecards.')
             else: st.caption('Single innings performances; minimum matches, runs, wickets, innings and overs filters do not apply.')
     with tabs[4]:
         manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions,records)
@@ -569,6 +569,15 @@ def manage(mappings,known,missing,chosen,start,end,categories,quality,exclusions
         if st.button('Refresh this match',disabled=selected is None,key='stats_refresh'):
             run_import([r for r in all_records if r["match_id"]==opts[selected]["match_id"]],True)
         st.caption('A correction replaces the entire stored club-side snapshot atomically. If retrieval or validation fails, the previous data is retained.')
+    with st.expander('Backfill no-ball totals',expanded=False):
+        pending=[r for r in chosen if cs.needs_no_balls_backfill(r)]
+        match_ids=list(dict.fromkeys(r['match_id'] for r in sorted(pending,key=lambda r:(r['match_date'],r['match_id']))))
+        st.write(f'{len(match_ids)} previously imported matches need the no-ball field in this selection.')
+        st.caption('One-time backfill of older snapshots. No fixture discovery or database reset. Only matches missing the stored field are requested, sequentially with the usual pacing; successful updates are saved immediately. If the source has no value, the total remains unavailable.')
+        batch=st.selectbox('Matches per backfill batch',[5,10,25],index=1,key='stats_nb_batch')
+        if st.button('Backfill next batch',disabled=not match_ids,key='stats_nb_backfill'):
+            selected_ids=set(match_ids[:batch])
+            run_import([r for r in all_records if r['match_id'] in selected_ids],True)
     with st.expander('4. Validate a scorecard (diagnostic)',expanded=False):
         st.caption('Read-only. Checks the actual response schema for one imported match using the existing 10-minute scorecard cache. At most one request if not cached. No database writes or raw player details in the diagnostic file.')
         opts={r['id']:r for r in chosen if r.get('status')=='completed'}
